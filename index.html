@@ -793,6 +793,10 @@
             <span class="stat-label">Injection Range</span>
             <span class="stat-value" id="rangeValue">—</span>
         </div>
+        <div class="stat-row">
+            <span class="stat-label">Causal Cone (Z&lt;X)</span>
+            <span class="stat-value" id="causalConeStatus">—</span>
+        </div>
     </div>
     
     <div class="overlay legend-panel">
@@ -874,8 +878,18 @@
         const gl = canvas.getContext('webgl2', { 
             antialias: true,
             alpha: false,
-            preserveDrawingBuffer: true
+            preserveDrawingBuffer: false
         });
+
+        // On-demand screenshot helper: renders a fresh frame immediately before readback
+        // so preserveDrawingBuffer does not need to stay enabled every frame.
+        function captureCanvasDataURL(type = 'image/png', quality) {
+            if (typeof render === 'function') {
+                render(false);
+            }
+            return canvas.toDataURL(type, quality);
+        }
+        window.captureCanvasDataURL = captureCanvasDataURL;
         
         if (!gl) {
             alert('WebGL2 not supported');
@@ -1544,6 +1558,40 @@
         let sortedIndices = null;
         let lastSortTime = 0;
         
+        // Client-side causal-cone invariant verifier: steering injected at layer X
+        // must not alter observations at strictly earlier layers Z < X (|Δ| ≈ 0).
+        function verifyCausalCone(data, tolerance = 1e-4) {
+            let checked = 0;
+            let violations = 0;
+            let maxAbsDelta = 0;
+            const base = data && Array.isArray(data.base) ? data.base : [];
+            const steered = data && data.steered ? data.steered : {};
+
+            for (const startKey of Object.keys(steered)) {
+                const start = parseInt(startKey, 10);
+                const ends = steered[startKey];
+                for (const endKey of Object.keys(ends)) {
+                    const layerValues = ends[endKey];
+                    const limit = Math.min(start, layerValues.length, base.length);
+                    for (let z = 0; z < limit; z++) {
+                        const delta = Math.abs(layerValues[z] - base[z]);
+                        checked++;
+                        if (delta > maxAbsDelta) maxAbsDelta = delta;
+                        if (delta > tolerance) violations++;
+                    }
+                }
+            }
+
+            return {
+                checked,
+                violations,
+                maxAbsDelta,
+                tolerance,
+                passed: violations === 0,
+            };
+        }
+        window.verifyCausalCone = verifyCausalCone;
+
         // Load data
         async function loadData() {
             const response = await fetch('logit_lens_grid_sweep.json');
@@ -1632,6 +1680,20 @@
             // Update stats
             document.getElementById('maxValue').textContent = globalMax.toFixed(2);
             document.getElementById('rangeValue').textContent = `1-${maxStart}`;
+
+            // Verify causal-cone invariant (Z < X => |Δ| ≈ 0)
+            const causalReport = verifyCausalCone(data);
+            const causalEl = document.getElementById('causalConeStatus');
+            if (causalEl) {
+                if (causalReport.passed) {
+                    causalEl.textContent = `OK (max |Δ| ${causalReport.maxAbsDelta.toExponential(1)})`;
+                    causalEl.style.color = '#4ade80';
+                } else {
+                    causalEl.textContent = `WARN ${causalReport.violations} (max |Δ| ${causalReport.maxAbsDelta.toExponential(1)})`;
+                    causalEl.style.color = '#f87171';
+                }
+                causalEl.title = `Checked ${causalReport.checked.toLocaleString()} pre-injection points (Z < X), tolerance ${causalReport.tolerance}`;
+            }
             
             dataLoaded = true;
             document.getElementById('loading').classList.add('hidden');
@@ -2094,7 +2156,7 @@
         let startTime = performance.now();
         let lastEye = [0, 0, 0];
         
-        function render() {
+        function render(scheduleNext = true) {
             const time = (performance.now() - startTime) / 1000;
             
             // Auto-rotate disabled
@@ -2281,7 +2343,9 @@
                 }
             }
             
-            requestAnimationFrame(render);
+            if (scheduleNext !== false) {
+                requestAnimationFrame(render);
+            }
         }
         
         // ========================================
